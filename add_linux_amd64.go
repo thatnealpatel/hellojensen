@@ -51,6 +51,13 @@ func Add(a, b []uint32) (out []uint32, err error) {
 	return out, nil
 }
 
+type addContext struct {
+	d      *driver
+	fn     uintptr
+	blocks uint32
+	bytes  uint64
+}
+
 // residentAdd is usable only during its
 // withResidentAdd callback. Keep the CUDA
 // parameter array in its own allocation:
@@ -58,19 +65,15 @@ func Add(a, b []uint32) (out []uint32, err error) {
 // for unpinned Go pointers, and the
 // driver pointer must not be part of it.
 type residentAdd struct {
-	d      *driver
-	fn     uintptr
-	blocks uint32
-	bytes  uint64
+	*addContext
 	out    uint64
 	params *[4]unsafe.Pointer
 }
 
-// withResidentAdd requires equal, nonempty inputs of a supported size. It calls
-// use synchronously on the calling goroutine and locked OS thread. The callback
-// must not retain r or use it from another goroutine.
-func withResidentAdd(a, b []uint32, use func(*residentAdd) error) (err error) {
-	n := uint64(len(a))
+// withAddContext calls use on a locked OS thread with a private
+// context and loaded add kernel. The callback must not retain r or
+// change goroutines.
+func withAddContext(n uint64, use func(*addContext) error) (err error) {
 	blocks, err := blockCount(n)
 	if err != nil {
 		return err
@@ -113,38 +116,52 @@ func withResidentAdd(a, b []uint32, use func(*residentAdd) error) (err error) {
 		return err
 	}
 
-	bytes := n * 4
-	var mem [3]uint64 // CUdeviceptrs for a, b, and out, in PTX parameter order.
-	for j := range mem {
-		if err := check("cuMemAlloc_v2", d.memAlloc(&mem[j], bytes)); err != nil {
+	return use(&addContext{d: d, fn: fn, blocks: blocks, bytes: n * 4})
+}
+
+// withResidentAdd requires equal, nonempty inputs of a supported size. It
+// calls use synchronously on the calling goroutine and locked OS thread.
+// The callback must not retain r or use it from another goroutine.
+func withResidentAdd(a, b []uint32, use func(*residentAdd) error) error {
+	return withAddContext(uint64(len(a)), func(ctx *addContext) error {
+		d, bytes := ctx.d, ctx.bytes
+		var mem [3]uint64 // CUdeviceptrs for a, b, and out, in PTX parameter order.
+		for j := range mem {
+			if err := check("cuMemAlloc_v2", d.memAlloc(&mem[j], bytes)); err != nil {
+				return err
+			}
+		}
+		if err := check("cuMemcpyHtoD_v2(a)", d.memcpyHtoD(mem[0], &a[0], bytes)); err != nil {
 			return err
 		}
-	}
-	if err := check("cuMemcpyHtoD_v2(a)", d.memcpyHtoD(mem[0], &a[0], bytes)); err != nil {
-		return err
-	}
-	if err := check("cuMemcpyHtoD_v2(b)", d.memcpyHtoD(mem[1], &b[0], bytes)); err != nil {
-		return err
-	}
+		if err := check("cuMemcpyHtoD_v2(b)", d.memcpyHtoD(mem[1], &b[0], bytes)); err != nil {
+			return err
+		}
 
-	// CUDA copies the pointed-to argument
-	// values during cuLaunchKernel. Pin the
-	// Go objects referenced by the parameter
-	// array throughout the callback.
-	length := uint32(n)
-	var pins runtime.Pinner
-	pins.Pin(&mem[0])
-	pins.Pin(&length)
-	defer pins.Unpin()
-	r := residentAdd{
-		d: d, fn: fn, blocks: blocks, bytes: bytes, out: mem[2],
-		params: &[4]unsafe.Pointer{unsafe.Pointer(&mem[0]), unsafe.Pointer(&mem[1]), unsafe.Pointer(&mem[2]), unsafe.Pointer(&length)},
-	}
-	return use(&r)
+		// CUDA copies the pointed-to argument
+		// values during cuLaunchKernel. Pin
+		// the Go objects referenced by the
+		// parameter array throughout the
+		// callback.
+		length := uint32(len(a))
+		var pins runtime.Pinner
+		pins.Pin(&mem[0])
+		pins.Pin(&length)
+		defer pins.Unpin()
+		r := residentAdd{
+			addContext: ctx, out: mem[2],
+			params: &[4]unsafe.Pointer{unsafe.Pointer(&mem[0]), unsafe.Pointer(&mem[1]), unsafe.Pointer(&mem[2]), unsafe.Pointer(&length)},
+		}
+		return use(&r)
+	})
+}
+
+func (r *addContext) launch(params *[4]unsafe.Pointer) error {
+	return check("cuLaunchKernel", r.d.launchKernel(r.fn, r.blocks, 1, 1, blockWidth, 1, 1, 0, 0, &params[0], nil))
 }
 
 func (r *residentAdd) launchSync() error {
-	if err := check("cuLaunchKernel", r.d.launchKernel(r.fn, r.blocks, 1, 1, blockWidth, 1, 1, 0, 0, &r.params[0], nil)); err != nil {
+	if err := r.launch(r.params); err != nil {
 		return err
 	}
 	return check("cuCtxSynchronize", r.d.ctxSynchronize())

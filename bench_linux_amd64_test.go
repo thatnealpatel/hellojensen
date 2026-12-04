@@ -46,14 +46,19 @@ func checkBoundaries(t *testing.T, add func(a, b []uint32) ([]uint32, error)) {
 	}
 }
 
-func benchAdd(b *testing.B, run func(b *testing.B, resident bool, a, rhs []uint32) []uint32) {
-	sizes := []int{8, 1025, 65536, 1048576, 16777216}
-	if *addSize != 0 {
-		if *addSize < 1 || *addSize >= 1<<32 {
-			b.Fatal("-add-size must fit a positive uint32")
-		}
-		sizes = []int{*addSize}
+func benchmarkSizes(b *testing.B) []int {
+	b.Helper()
+	if *addSize == 0 {
+		return []int{8, 1025, 65536, 1048576, 16777216}
 	}
+	if *addSize < 1 || *addSize >= 1<<32 {
+		b.Fatal("-add-size must fit a positive uint32")
+	}
+	return []int{*addSize}
+}
+
+func benchAdd(b *testing.B, run func(b *testing.B, resident bool, a, rhs []uint32) []uint32) {
+	sizes := benchmarkSizes(b)
 	for _, family := range []string{"HostSlices", "Resident"} {
 		for _, n := range sizes {
 			b.Run(fmt.Sprintf("%s/n=%d", family, n), func(b *testing.B) {

@@ -3,6 +3,7 @@
 package hellojensen
 
 import (
+	"errors"
 	"simd/archsimd"
 	"testing"
 )
@@ -75,3 +76,16 @@ func BenchmarkAdd(b *testing.B) {
 }
 
 func BenchmarkAddGo(b *testing.B) { benchCPU(b, fillGo) }
+
+func withAddTwice(n int, use func(run func(a, b, c []uint32) ([]uint32, error)) error) error {
+	if !archsimd.X86.AVX2() {
+		return errors.New("AVX2 unavailable on this CPU")
+	}
+	tmp := make([]uint32, n)
+	return use(func(a, b, c []uint32) ([]uint32, error) {
+		fillAVX2(tmp, a, b)
+		out := make([]uint32, n)
+		fillAVX2(out, tmp, c)
+		return out, nil
+	})
+}
