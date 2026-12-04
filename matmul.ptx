@@ -1,0 +1,183 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry matmul_f32(
+    .param .u64 a_ptr, .param .u64 b_ptr, .param .u64 c_ptr, .param .u32 dim
+)
+.reqntid 32, 8, 1
+{
+    .shared .align 4 .b8 tile_a[2048]; // 32 rows x 16 K
+    .shared .align 4 .b8 tile_b[4096]; // 16 K x 64 columns
+    .reg .pred %pcol0, %pcol1, %prow, %pk, %p0, %p1, %more;
+    .reg .u32 %n, %tx, %ty, %bx, %by, %col0, %col1, %row0, %arow, %ak;
+    .reg .u32 %lane, %row_bytes, %kbase, %k, %j, %index;
+    .reg .u32 %sa, %sb, %a_write, %b_write, %a_read, %b_read;
+    .reg .u64 %a, %b, %c, %ga0, %ga1, %gb0, %gb1, %gc, %step, %offset;
+    .reg .f32 %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;
+    .reg .f32 %c00, %c01, %c10, %c11, %c20, %c21, %c30, %c31;
+
+    ld.param.u64 %a, [a_ptr];
+    ld.param.u64 %b, [b_ptr];
+    ld.param.u64 %c, [c_ptr];
+    ld.param.u32 %n, [dim];
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %bx, %ctaid.x;
+    mov.u32 %by, %ctaid.y;
+    mul.lo.u32 %by, %by, 32;
+
+    // Each warp covers 32 contiguous columns per memory instruction.
+    // Lane outputs have row offsets {0,8,16,24} and column offsets {0,32}.
+    mad.lo.u32 %col0, %bx, 64, %tx;
+    add.u32 %col1, %col0, 32;
+    add.u32 %row0, %by, %ty;
+    setp.lt.u32 %pcol0, %col0, %n;
+    setp.lt.u32 %pcol1, %col1, %n;
+    shl.b32 %row_bytes, %n, 2;
+
+    // Load A in contiguous half-warps along K, and B in contiguous
+    // warps along columns.
+    mad.lo.u32 %lane, %ty, 32, %tx;
+    shr.u32 %arow, %lane, 4;
+    add.u32 %arow, %arow, %by;
+    and.b32 %ak, %tx, 15;
+    mad.lo.u32 %index, %arow, %n, %ak;
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %ga0, %a, %offset;
+    mul.wide.u32 %step, %row_bytes, 16;
+    add.u64 %ga1, %ga0, %step;
+
+    mad.lo.u32 %index, %ty, %n, %col0;
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %gb0, %b, %offset;
+    mul.wide.u32 %offset, %row_bytes, 8;
+    add.u64 %gb1, %gb0, %offset;
+
+    mov.u32 %sa, tile_a;
+    mov.u32 %sb, tile_b;
+    mad.lo.u32 %a_write, %lane, 4, %sa;
+    mad.lo.u32 %b_write, %ty, 256, %sb;
+    mad.lo.u32 %b_write, %tx, 4, %b_write;
+    mad.lo.u32 %sa, %ty, 64, %sa;
+    mad.lo.u32 %sb, %tx, 4, %sb;
+
+    mov.f32 %c00, 0f00000000;
+    mov.f32 %c01, 0f00000000;
+    mov.f32 %c10, 0f00000000;
+    mov.f32 %c11, 0f00000000;
+    mov.f32 %c20, 0f00000000;
+    mov.f32 %c21, 0f00000000;
+    mov.f32 %c30, 0f00000000;
+    mov.f32 %c31, 0f00000000;
+    mov.u32 %kbase, 0;
+
+load_tile:
+    // Zero-fill invalid loads. Even lanes with no valid output must
+    // write their share of the tiles and reach both barriers.
+    mov.f32 %a0, 0f00000000;
+    mov.f32 %a1, 0f00000000;
+    add.u32 %k, %kbase, %ak;
+    setp.lt.u32 %pk, %k, %n;
+    setp.lt.u32 %prow, %arow, %n;
+    and.pred %p0, %pk, %prow;
+    @%p0 ld.global.f32 %a0, [%ga0];
+    add.u32 %index, %arow, 16;
+    setp.lt.u32 %prow, %index, %n;
+    and.pred %p1, %pk, %prow;
+    @%p1 ld.global.f32 %a1, [%ga1];
+    st.shared.f32 [%a_write], %a0;
+    st.shared.f32 [%a_write+1024], %a1;
+
+    mov.f32 %b0, 0f00000000;
+    mov.f32 %b1, 0f00000000;
+    mov.f32 %b2, 0f00000000;
+    mov.f32 %b3, 0f00000000;
+    add.u32 %k, %kbase, %ty;
+    setp.lt.u32 %pk, %k, %n;
+    and.pred %p0, %pk, %pcol0;
+    and.pred %p1, %pk, %pcol1;
+    @%p0 ld.global.f32 %b0, [%gb0];
+    @%p1 ld.global.f32 %b1, [%gb0+128];
+    add.u32 %k, %k, 8;
+    setp.lt.u32 %pk, %k, %n;
+    and.pred %p0, %pk, %pcol0;
+    and.pred %p1, %pk, %pcol1;
+    @%p0 ld.global.f32 %b2, [%gb1];
+    @%p1 ld.global.f32 %b3, [%gb1+128];
+    st.shared.f32 [%b_write], %b0;
+    st.shared.f32 [%b_write+128], %b1;
+    st.shared.f32 [%b_write+2048], %b2;
+    st.shared.f32 [%b_write+2176], %b3;
+    bar.sync 0;
+
+    mov.u32 %a_read, %sa;
+    mov.u32 %b_read, %sb;
+    mov.u32 %j, 0;
+compute_tile:
+    // Broadcast A across the warp; read B from consecutive banks.
+    ld.shared.f32 %a0, [%a_read];
+    ld.shared.f32 %a1, [%a_read+512];
+    ld.shared.f32 %a2, [%a_read+1024];
+    ld.shared.f32 %a3, [%a_read+1536];
+    ld.shared.f32 %b0, [%b_read];
+    ld.shared.f32 %b1, [%b_read+128];
+    fma.rn.f32 %c00, %a0, %b0, %c00;
+    fma.rn.f32 %c01, %a0, %b1, %c01;
+    fma.rn.f32 %c10, %a1, %b0, %c10;
+    fma.rn.f32 %c11, %a1, %b1, %c11;
+    fma.rn.f32 %c20, %a2, %b0, %c20;
+    fma.rn.f32 %c21, %a2, %b1, %c21;
+    fma.rn.f32 %c30, %a3, %b0, %c30;
+    fma.rn.f32 %c31, %a3, %b1, %c31;
+    add.u32 %a_read, %a_read, 4;
+    add.u32 %b_read, %b_read, 256;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %more, %j, 16;
+    @%more bra.uni compute_tile;
+    bar.sync 0;
+
+    add.u64 %ga0, %ga0, 64;
+    add.u64 %ga1, %ga1, 64;
+    add.u64 %gb0, %gb0, %step;
+    add.u64 %gb1, %gb1, %step;
+    add.u32 %kbase, %kbase, 16;
+    setp.lt.u32 %more, %kbase, %n;
+    @%more bra.uni load_tile;
+
+    mad.lo.u32 %index, %row0, %n, %col0;
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %gc, %c, %offset;
+    mul.wide.u32 %step, %row_bytes, 8;
+
+    setp.lt.u32 %prow, %row0, %n;
+    and.pred %p0, %prow, %pcol0;
+    and.pred %p1, %prow, %pcol1;
+    @%p0 st.global.f32 [%gc], %c00;
+    @%p1 st.global.f32 [%gc+128], %c01;
+
+    add.u32 %row0, %row0, 8;
+    add.u64 %gc, %gc, %step;
+    setp.lt.u32 %prow, %row0, %n;
+    and.pred %p0, %prow, %pcol0;
+    and.pred %p1, %prow, %pcol1;
+    @%p0 st.global.f32 [%gc], %c10;
+    @%p1 st.global.f32 [%gc+128], %c11;
+
+    add.u32 %row0, %row0, 8;
+    add.u64 %gc, %gc, %step;
+    setp.lt.u32 %prow, %row0, %n;
+    and.pred %p0, %prow, %pcol0;
+    and.pred %p1, %prow, %pcol1;
+    @%p0 st.global.f32 [%gc], %c20;
+    @%p1 st.global.f32 [%gc+128], %c21;
+
+    add.u32 %row0, %row0, 8;
+    add.u64 %gc, %gc, %step;
+    setp.lt.u32 %prow, %row0, %n;
+    and.pred %p0, %prow, %pcol0;
+    and.pred %p1, %prow, %pcol1;
+    @%p0 st.global.f32 [%gc], %c30;
+    @%p1 st.global.f32 [%gc+128], %c31;
+    ret;
+}

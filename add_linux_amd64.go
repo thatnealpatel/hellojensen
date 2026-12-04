@@ -71,13 +71,21 @@ type residentAdd struct {
 }
 
 // withAddContext calls use on a locked OS thread with a private
-// context and loaded add kernel. The callback must not retain r or
-// change goroutines.
-func withAddContext(n uint64, use func(*addContext) error) (err error) {
+// context and loaded add kernel. The callback must not retain the
+// context or use it from another goroutine.
+func withAddContext(n uint64, use func(*addContext) error) error {
 	blocks, err := blockCount(n)
 	if err != nil {
 		return err
 	}
+	return withKernel(addPTX, "add_u32", func(d *driver, fn uintptr) error {
+		return use(&addContext{d: d, fn: fn, blocks: blocks, bytes: n * 4})
+	})
+}
+
+// withKernel loads an entry in a private CUDA context and calls use on the
+// locked OS thread.
+func withKernel(ptx, name string, use func(*driver, uintptr) error) (err error) {
 	d, err := openDriver()
 	if err != nil {
 		return fmt.Errorf("open libcuda.so.1: %w", err)
@@ -107,16 +115,16 @@ func withAddContext(n uint64, use func(*addContext) error) (err error) {
 	}()
 
 	var mod, fn uintptr
-	image := []byte(addPTX + "\x00")
+	image := []byte(ptx + "\x00")
 	if err := check("cuModuleLoadData", d.moduleLoadData(&mod, &image[0])); err != nil {
 		return err
 	}
-	name := []byte("add_u32\x00")
-	if err := check("cuModuleGetFunction(add_u32)", d.moduleGetFunction(&fn, mod, &name[0])); err != nil {
+	entry := []byte(name + "\x00")
+	if err := check("cuModuleGetFunction("+name+")", d.moduleGetFunction(&fn, mod, &entry[0])); err != nil {
 		return err
 	}
 
-	return use(&addContext{d: d, fn: fn, blocks: blocks, bytes: n * 4})
+	return use(d, fn)
 }
 
 // withResidentAdd requires equal, nonempty inputs of a supported size. It
