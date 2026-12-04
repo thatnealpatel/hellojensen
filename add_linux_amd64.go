@@ -38,28 +38,60 @@ func Add(a, b []uint32) (out []uint32, err error) {
 	if len(a) == 0 {
 		return []uint32{}, nil
 	}
+	err = withResidentAdd(a, b, func(r *residentAdd) error {
+		if err := r.launchSync(); err != nil {
+			return err
+		}
+		out = make([]uint32, len(a))
+		return r.read(out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// residentAdd is usable only during its
+// withResidentAdd callback. Keep the CUDA
+// parameter array in its own allocation:
+// the binding checks the whole allocation
+// for unpinned Go pointers, and the
+// driver pointer must not be part of it.
+type residentAdd struct {
+	d      *driver
+	fn     uintptr
+	blocks uint32
+	bytes  uint64
+	out    uint64
+	params *[4]unsafe.Pointer
+}
+
+// withResidentAdd requires equal, nonempty inputs of a supported size. It calls
+// use synchronously on the calling goroutine and locked OS thread. The callback
+// must not retain r or use it from another goroutine.
+func withResidentAdd(a, b []uint32, use func(*residentAdd) error) (err error) {
 	n := uint64(len(a))
 	blocks, err := blockCount(n)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	d, err := openDriver()
 	if err != nil {
-		return nil, fmt.Errorf("open libcuda.so.1: %w", err)
+		return fmt.Errorf("open libcuda.so.1: %w", err)
 	}
 	if err := check("cuInit", d.init(0)); err != nil {
-		return nil, err
+		return err
 	}
 	var device int32
 	if err := check("cuDeviceGet(0)", d.deviceGet(&device, 0)); err != nil {
-		return nil, err
+		return err
 	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var ctx uintptr
 	if err := check("cuCtxCreate_v2", d.ctxCreate(&ctx, 0, device)); err != nil {
-		return nil, err
+		return err
 	}
 	// Destroying this private context
 	// releases its module and all cuMemAlloc
@@ -67,53 +99,59 @@ func Add(a, b []uint32) (out []uint32, err error) {
 	// and pops it from this thread.
 	defer func() {
 		if e := check("cuCtxDestroy_v2", d.ctxDestroy(ctx)); e != nil {
-			out, err = nil, errors.Join(err, e)
+			err = errors.Join(err, e)
 		}
 	}()
 
 	var mod, fn uintptr
 	image := []byte(addPTX + "\x00")
 	if err := check("cuModuleLoadData", d.moduleLoadData(&mod, &image[0])); err != nil {
-		return nil, err
+		return err
 	}
 	name := []byte("add_u32\x00")
 	if err := check("cuModuleGetFunction(add_u32)", d.moduleGetFunction(&fn, mod, &name[0])); err != nil {
-		return nil, err
+		return err
 	}
 
 	bytes := n * 4
 	var mem [3]uint64 // CUdeviceptrs for a, b, and out, in PTX parameter order.
 	for j := range mem {
 		if err := check("cuMemAlloc_v2", d.memAlloc(&mem[j], bytes)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := check("cuMemcpyHtoD_v2(a)", d.memcpyHtoD(mem[0], &a[0], bytes)); err != nil {
-		return nil, err
+		return err
 	}
 	if err := check("cuMemcpyHtoD_v2(b)", d.memcpyHtoD(mem[1], &b[0], bytes)); err != nil {
-		return nil, err
+		return err
 	}
 
 	// CUDA copies the pointed-to argument
 	// values during cuLaunchKernel. Pin the
 	// Go objects referenced by the parameter
-	// array across the binding call.
+	// array throughout the callback.
 	length := uint32(n)
 	var pins runtime.Pinner
 	pins.Pin(&mem[0])
 	pins.Pin(&length)
 	defer pins.Unpin()
-	params := [...]unsafe.Pointer{unsafe.Pointer(&mem[0]), unsafe.Pointer(&mem[1]), unsafe.Pointer(&mem[2]), unsafe.Pointer(&length)}
-	if err := check("cuLaunchKernel", d.launchKernel(fn, blocks, 1, 1, blockWidth, 1, 1, 0, 0, &params[0], nil)); err != nil {
-		return nil, err
+	r := residentAdd{
+		d: d, fn: fn, blocks: blocks, bytes: bytes, out: mem[2],
+		params: &[4]unsafe.Pointer{unsafe.Pointer(&mem[0]), unsafe.Pointer(&mem[1]), unsafe.Pointer(&mem[2]), unsafe.Pointer(&length)},
 	}
-	if err := check("cuCtxSynchronize", d.ctxSynchronize()); err != nil {
-		return nil, err
+	return use(&r)
+}
+
+func (r *residentAdd) launchSync() error {
+	if err := check("cuLaunchKernel", r.d.launchKernel(r.fn, r.blocks, 1, 1, blockWidth, 1, 1, 0, 0, &r.params[0], nil)); err != nil {
+		return err
 	}
-	out = make([]uint32, len(a))
-	if err := check("cuMemcpyDtoH_v2", d.memcpyDtoH(&out[0], mem[2], bytes)); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return check("cuCtxSynchronize", r.d.ctxSynchronize())
+}
+
+// read copies the result into out, which must
+// have the input length.
+func (r *residentAdd) read(out []uint32) error {
+	return check("cuMemcpyDtoH_v2", r.d.memcpyDtoH(&out[0], r.out, r.bytes))
 }
